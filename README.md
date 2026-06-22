@@ -1,6 +1,27 @@
 [中文阅读](README_zh_cn.md)
 [日本語で読む](README_ja_jp.md)
 
+# Hunyuan3D-2GP-DirectML
+
+**Hunyuan3D-2GP-DirectML** optimizes and ports Tencent's 3D mesh generation pipeline to non-NVIDIA hardware by intercepting the native CUDA execution graph and routing it through Microsoft DirectML. It introduces a specialized memory firewall to handle intensive attention and 3D padding loops, preventing Windows TDR hardware driver lockups.
+
+> 💡 **Note:** This repository is a specialized downstream fork engineered to extend cross-platform hardware compatibility. For the core architectural capabilities, model weights, and base functionality, see the original repository documentation below.
+
+---
+
+## DirectML Specific Enhancements
+
+### Performance Optimization Flags
+To run this pipeline on hardware with constrained VRAM (e.g., consumer AMD Radeon or Intel Arc cards), use the custom attention fallback configuration flags:
+
+```bash
+# Default: Routes heavy O(N^2) attention matrices to host system RAM
+python gradio_app.py --attn-mode native
+
+# Extreme Low-VRAM: Leverages disk-backed memory mapping (np.memmap)
+python gradio_app.py --attn-mode disk
+```
+
 # Hunyuan3D-2GP: 3D Generation for the GPU Poor
 *GPU Poor version by **DeepBeepMeep**. This great video generator can now run smoothly with less than 6 GB of VRAM.*
 <BR>

@@ -370,30 +370,40 @@ class FlashVDMVolumeDecoding:
             (batch_size, grid_size[0], grid_size[1], grid_size[2])
         )
 
+        # DTGillespie - Corrected Device Layout Fallback
         for octree_depth_now in resolutions[1:]:
             grid_size = np.array([octree_depth_now + 1] * 3)
             resolution = bbox_size / octree_depth_now
-            next_index = torch.zeros(tuple(grid_size), dtype=dtype, device=device)
-            next_logits = torch.full(next_index.shape, -10000., dtype=dtype, device=device)
-            curr_points = extract_near_surface_volume_fn(grid_logits.squeeze(0), mc_level)
-            curr_points += grid_logits.squeeze(0).abs() < 0.95
+            
+            # --- 1. Move structural initialization to CPU ---
+            grid_logits_cpu = grid_logits.cpu()
+            next_index = torch.zeros(tuple(grid_size), dtype=dtype, device='cpu')
+            next_logits = torch.full(next_index.shape, -10000., dtype=dtype, device='cpu')
+            
+            # extract_near_surface_volume_fn now runs safely on CPU layout
+            curr_points = extract_near_surface_volume_fn(grid_logits_cpu.squeeze(0), mc_level)
+            curr_points += grid_logits_cpu.squeeze(0).abs() < 0.95
+
+            # Force dilation convolutions onto the CPU to dodge DML command queue issues
+            dilate_cpu = nn.Conv3d(1, 1, 3, padding=1, bias=False, device='cpu', dtype=dtype)
+            dilate_cpu.weight = torch.nn.Parameter(torch.ones(dilate_cpu.weight.shape, dtype=dtype, device='cpu'))
 
             if octree_depth_now == resolutions[-1]:
                 expand_num = 0
             else:
                 expand_num = 1
             for i in range(expand_num):
-                curr_points = dilate(curr_points.unsqueeze(0).to(dtype)).squeeze(0)
+                curr_points = dilate_cpu(curr_points.unsqueeze(0).to(dtype)).squeeze(0)
             (cidx_x, cidx_y, cidx_z) = torch.where(curr_points > 0)
 
             next_index[cidx_x * 2, cidx_y * 2, cidx_z * 2] = 1
             for i in range(2 - expand_num):
-                next_index = dilate(next_index.unsqueeze(0)).squeeze(0)
+                next_index = dilate_cpu(next_index.unsqueeze(0)).squeeze(0)
             nidx = torch.where(next_index > 0)
 
             next_points = torch.stack(nidx, dim=1)
-            next_points = (next_points * torch.tensor(resolution, dtype=torch.float32, device=device) +
-                           torch.tensor(bbox_min, dtype=torch.float32, device=device))
+            next_points = (next_points * torch.tensor(resolution, dtype=torch.float32, device='cpu') +
+                           torch.tensor(bbox_min, dtype=torch.float32, device='cpu'))
 
             query_grid_num = 6
             min_val = next_points.min(axis=0).values
@@ -404,11 +414,17 @@ class FlashVDMVolumeDecoding:
             index = index.sort()
             next_points = next_points[index.indices].unsqueeze(0).contiguous()
             unique_values = torch.unique(index.values, return_counts=True)
-            grid_logits = torch.zeros((next_points.shape[1]), dtype=latents.dtype, device=latents.device)
+            
+            # --- 2. Build the output collection array on the CPU ---
+            grid_logits_cpu_collector = torch.zeros((next_points.shape[1]), dtype=latents.dtype, device='cpu')
             input_grid = [[], []]
             logits_grid_list = []
             start_num = 0
             sum_num = 0
+            
+            # Send only the structured chunk coordinates to the device
+            next_points_device = next_points.to(device)
+            
             for grid_index, count in zip(unique_values[0].cpu().tolist(), unique_values[1].cpu().tolist()):
                 if sum_num + count < num_chunks or sum_num == 0:
                     sum_num += count
@@ -416,19 +432,24 @@ class FlashVDMVolumeDecoding:
                     input_grid[1].append(count)
                 else:
                     processor.topk = input_grid
-                    logits_grid = geo_decoder(queries=next_points[:, start_num:start_num + sum_num], latents=latents)
+                    logits_grid = geo_decoder(queries=next_points_device[:, start_num:start_num + sum_num], latents=latents)
                     start_num = start_num + sum_num
-                    logits_grid_list.append(logits_grid)
+                    logits_grid_list.append(logits_grid.cpu()) # Instantly offload completed batch weights to system RAM
                     input_grid = [[grid_index], [count]]
                     sum_num = count
             if sum_num > 0:
                 processor.topk = input_grid
-                logits_grid = geo_decoder(queries=next_points[:, start_num:start_num + sum_num], latents=latents)
-                logits_grid_list.append(logits_grid)
+                logits_grid = geo_decoder(queries=next_points_device[:, start_num:start_num + sum_num], latents=latents)
+                logits_grid_list.append(logits_grid.cpu())
+                
             logits_grid = torch.cat(logits_grid_list, dim=1)
-            grid_logits[index.indices] = logits_grid.squeeze(0).squeeze(-1)
-            next_logits[nidx] = grid_logits
-            grid_logits = next_logits.unsqueeze(0)
+            
+            # Safe CPU-side indexing alignment
+            grid_logits_cpu_collector[index.indices.cpu()] = logits_grid.squeeze(0).squeeze(-1)
+            
+            # --- 3. Update master tracking array entirely in host RAM ---
+            next_logits[nidx] = grid_logits_cpu_collector
+            grid_logits = next_logits.unsqueeze(0) # Keep on CPU for the next resolution loop iteration
 
         grid_logits[grid_logits == -10000.] = float('nan')
 

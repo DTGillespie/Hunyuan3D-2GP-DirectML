@@ -1,3 +1,610 @@
+"""
+Hunyuan3D-2GP DirectML & Low-VRAM Hardware Interception Patch
+Author: DTGillespie (github.com/DTGillespie)
+Date: June 2026
+
+Description:
+    This patch executes low-level patching on the PyTorch execution stack 
+    to trick NVIDIA-centric CUDA libraries (and VRAM managers like MMGP) into 
+    routing compute through the Microsoft DirectML adapter backend. Additionally, 
+    it injects an automatic, configurable host-side fallback mechanism for high-order 
+    O(N^2) multi-head attention operations when VRAM limits overflow.
+"""
+
+import sys
+import inspect
+import torch
+import torch_directml
+import builtins as builtins_mod
+import numpy as np
+import tempfile
+import os
+import gc
+
+fallback_mode = "native"
+if "--attn-mode" in sys.argv:
+    try:
+        idx = sys.argv.index("--attn-mode")
+        if idx + 1 < len(sys.argv):
+            mode_val = sys.argv[idx + 1].strip().lower()
+            if mode_val == "disk":
+                fallback_mode = "disk"
+    except ValueError:
+        pass
+
+# ==============================================================================
+# SECTION 1: INSPECT VALIDATION GATE INTERCEPTION (TORCH._DYNAMO & JIT TRICKERY)
+# ==============================================================================
+_old_isclass = inspect.isclass
+def _new_isclass(object):
+    if hasattr(object, '__name__') and object.__name__ == 'DummyStream':
+        return True
+    return _old_isclass(object)
+inspect.isclass = _new_isclass
+
+_old_issubclass = issubclass
+def _new_issubclass(cls, classinfo):
+    if hasattr(cls, '__name__') and cls.__name__ == 'DummyStream':
+        return True
+    try:
+        return _old_issubclass(cls, classinfo)
+    except TypeError:
+        return False
+        
+setattr(builtins_mod, 'issubclass', _new_issubclass)
+
+if not hasattr(torch.nn, 'Buffer'):
+    torch.nn.Buffer = torch.Tensor
+
+# ==============================================================================
+# SECTION 2: CUDA HARDWARE ABSTRACT LAYER (HAL) EMULATION
+# ==============================================================================
+torch.cuda.is_available = lambda: True
+torch.cuda.device_count = lambda: 1
+torch.cuda.set_device = lambda device: None
+torch.cuda.get_device_name = lambda device=None: "DirectML AMD Adapter"
+torch.cuda.current_device = lambda: 0
+torch.cuda._lazy_init = lambda: None
+torch.cuda.synchronize = lambda device=None: None
+torch.cuda._exchange_device = lambda device: 0
+
+class DummyDeviceContext:
+    def __init__(self, *args, **kwargs): 
+        self.prev_idx = 0
+    def __enter__(self): 
+        return self
+    def __exit__(self, exc_type, exc_val, exc_tb): 
+        pass
+
+torch.cuda.device = DummyDeviceContext
+
+# ==============================================================================
+# SECTION 3: VRAM SCANNER & ASYNCHRONOUS ENGINE PROXIES (MMGP COMPATIBILITY)
+# ==============================================================================
+class DummyProperties:
+    def __init__(self):
+        self.total_memory = 8 * 1024 * 1024 * 1024  
+        self.major = 8                               
+        self.minor = 0
+        self.name = "DirectML AMD Adapter"
+torch.cuda.get_device_properties = lambda device=None: DummyProperties()
+
+class DummyStream:
+    def __init__(self, *args, **kwargs):
+        self.cuda_stream = 0
+        self.stream_id = 0
+        self.device = torch_directml.device()
+        self.index = 0
+        self.device_index = 0 
+        self.device_type = "cuda"    
+        self.priority = 0          
+        self._as_parameter_ = 0
+        
+    def query(self): 
+        return True
+    def synchronize(self): 
+        pass
+    def __getattr__(self, name):
+        return 0
+
+torch.cuda.default_stream = lambda device=None: DummyStream()
+torch.cuda.current_stream = lambda device=None: DummyStream()
+torch.cuda.Stream = DummyStream
+
+if not hasattr(torch._C, '_cuda_getDefaultStream'):
+    torch._C._cuda_getDefaultStream = lambda *args, **kwargs: 0
+if not hasattr(torch._C, '_cuda_getCurrentStream'):
+    torch._C._cuda_getCurrentStream = lambda *args, **kwargs: 0
+if not hasattr(torch._C, '_cuda_setStream'):
+    torch._C._cuda_setStream = lambda *args, **kwargs: None
+
+# ==============================================================================
+# SECTION 4: TENSOR REGISTRY INTERCEPTION & CONFIGURABLE FALLBACK ATTENTION
+# ==============================================================================
+_old_device_cls = torch.device
+
+def _is_cuda_device(d):
+    if isinstance(d, str) and (d == 'cuda' or d.startswith('cuda:')):
+        return True
+    if isinstance(d, _old_device_cls) and d.type == 'cuda':
+        return True
+    return False
+
+# Explicitly check for host system RAM requests
+def _is_cpu_device(d):
+    if isinstance(d, str) and d == 'cpu':
+        return True
+    if isinstance(d, _old_device_cls) and d.type == 'cpu':
+        return True
+    return False
+
+class DeviceMeta(type):
+    def __instancecheck__(cls, instance):
+        return isinstance(instance, _old_device_cls)
+    def __subclasscheck__(cls, subclass):
+        return issubclass(subclass, _old_device_cls)
+
+class FakeDevice(metaclass=DeviceMeta):
+    def __new__(cls, *args, **kwargs):
+        if len(args) > 0 and isinstance(args[0], str) and args[0] == 'cpu':
+            return _old_device_cls('cpu')
+        if len(args) > 0 and (isinstance(args[0], str) and args[0].startswith('cuda')):
+            return torch_directml.device()
+        if 'type' in kwargs and kwargs['type'] == 'cuda':
+            return torch_directml.device()
+        return _old_device_cls(*args, **kwargs)
+
+torch.device = FakeDevice
+
+_old_to = torch.nn.Module.to
+def _new_to(self, *args, **kwargs):
+    # Hard structural short-circuit for explicit host system RAM staging requests
+    if len(args) > 0 and _is_cpu_device(args[0]):
+        return _old_to(self, _old_device_cls('cpu'), *args[1:], **kwargs)
+    if 'device' in kwargs and _is_cpu_device(kwargs['device']):
+        kwargs['device'] = _old_device_cls('cpu')
+        return _old_to(self, *args, **kwargs)
+
+    args = tuple(torch_directml.device() if _is_cuda_device(x) else x for x in args)
+    if 'device' in kwargs and _is_cuda_device(kwargs['device']):
+        kwargs['device'] = torch_directml.device()
+    return _old_to(self, *args, **kwargs)
+torch.nn.Module.to = _new_to
+
+_old_tensor_to = torch.Tensor.to
+def _new_tensor_to(self, *args, **kwargs):
+    if 'non_blocking' in kwargs:
+        kwargs['non_blocking'] = False
+        
+    # Hard structural short-circuit for explicit host system RAM staging requests
+    if len(args) > 0 and _is_cpu_device(args[0]):
+        return _old_tensor_to(self, _old_device_cls('cpu'), *args[1:], **kwargs)
+    if 'device' in kwargs and _is_cpu_device(kwargs['device']):
+        kwargs['device'] = _old_device_cls('cpu')
+        return _old_tensor_to(self, *args, **kwargs)
+
+    args = tuple(torch_directml.device() if _is_cuda_device(x) else x for x in args)
+    if 'device' in kwargs and _is_cuda_device(kwargs['device']):
+        kwargs['device'] = torch_directml.device()
+    return _old_tensor_to(self, *args, **kwargs)
+torch.Tensor.to = _new_tensor_to
+
+def _new_cuda(self, device=None, non_blocking=False, **kwargs):
+    return _old_tensor_to(self, device=torch_directml.device(), non_blocking=False)
+torch.Tensor.cuda = _new_cuda
+
+# Disable raw CUDA flash attention features; assert memory-efficient math fallbacks
+torch.backends.cuda.flash_sdp_enabled = lambda: False
+torch.backends.cuda.mem_efficient_sdp_enabled = lambda: True
+torch.backends.cuda.math_sdp_enabled = lambda: True
+
+_old_sdpa = torch.nn.functional.scaled_dot_product_attention if hasattr(torch.nn.functional, 'scaled_dot_product_attention') else getattr(torch, 'scaled_dot_product_attention', None)
+
+def _new_sdpa(*args, **kwargs):
+    try:
+        return _old_sdpa(*args, **kwargs)
+    except RuntimeError as e:
+        err_msg = str(e).lower()
+        if any(x in err_msg for x in ["out of memory", "allocate", "video memory"]):
+            q = args[0] if len(args) > 0 else kwargs.get('query')
+            k = args[1] if len(args) > 1 else kwargs.get('key')
+            v = args[2] if len(args) > 2 else kwargs.get('value')
+            
+            if q is None or k is None or v is None:
+                raise e
+                
+            dev = q.device
+
+            if fallback_mode == "native":
+                # STRATEGY A: Original high-speed native CPU PyTorch implementation 
+                print(f"\n[DirectML Interceptor] Caught attention VRAM overflow (Shape: {list(q.shape)}). Routing calculation to Host System RAM...")
+                cpu_args = tuple(x.to('cpu') if isinstance(x, torch.Tensor) else x for x in args)
+                cpu_kwargs = {k: (v.to('cpu') if isinstance(v, torch.Tensor) else v) for k, v in kwargs.items()}
+                
+                res_cpu = _old_sdpa(*cpu_args, **cpu_kwargs)
+                res_dev = torch.empty(res_cpu.shape, dtype=res_cpu.dtype, device=dev)
+                res_dev.copy_(res_cpu, non_blocking=False)
+                return res_dev
+                    
+            else:
+                # STRATEGY B: Disk Serialization via manual NumPy matrix memory-mapping allocation
+                print(f"\n[DirectML Interceptor] Caught attention hardware overflow (Shape: {list(q.shape)}).")
+                print("[DirectML Interceptor] System Protection Engine: Routing O(N^2) Matrix via [DISK] Serialization...")
+                
+                q_cpu = q.detach().to('cpu').contiguous().numpy()
+                k_cpu = k.detach().to('cpu').contiguous().numpy()
+                v_cpu = v.detach().to('cpu').contiguous().numpy()
+                
+                B, H, L, E = q_cpu.shape
+                _, _, S, _ = k_cpu.shape
+                
+                out_cpu = np.zeros((B, H, L, v_cpu.shape[-1]), dtype='float32')
+                scale = 1.0 / np.sqrt(E)
+                
+                tmpdir = tempfile.mkdtemp()
+                try:
+                    for b in range(B):
+                        for h in range(H):
+                            mmap_path = os.path.join(tmpdir, f"head_{b}_{h}.dat")
+                            
+                            head_scores = np.dot(q_cpu[b, h], k_cpu[b, h].T) * scale
+                            head_scores -= np.max(head_scores, axis=-1, keepdims=True)
+                            exp_matrix = np.exp(head_scores)
+                            softmax_matrix = exp_matrix / np.sum(exp_matrix, axis=-1, keepdims=True)
+                            
+                            attn_head = np.memmap(mmap_path, dtype='float32', mode='w+', shape=(L, S))
+                            attn_head[:] = softmax_matrix
+                            attn_head.flush()
+                            
+                            del head_scores, exp_matrix, softmax_matrix
+                            
+                            out_cpu[b, h] = np.dot(attn_head, v_cpu[b, h])
+                            del attn_head
+                            try:
+                                os.remove(mmap_path)
+                            except OSError:
+                                pass
+                        gc.collect()
+                finally:
+                    try:
+                        import shutil
+                        shutil.rmtree(tmpdir, ignore_errors=True)
+                    except Exception:
+                        pass
+                
+                res_dev = torch.from_numpy(out_cpu).to(device=dev, dtype=q.dtype)
+                return res_dev
+        raise e
+
+torch.nn.functional.scaled_dot_product_attention = _new_sdpa
+if hasattr(torch, 'scaled_dot_product_attention'):
+    torch.scaled_dot_product_attention = _new_sdpa
+
+_old_global_gather = torch.gather
+def _new_global_gather(input, dim, index, *, sparse_grad=False, out=None):
+    """
+    Global interceptor for torch.gather.
+    Applies int32 layout mutations for DirectML to prevent driver mismatches,
+    and implements an automatic host CPU fallback if DirectML drops a structural parameter error.
+    """
+    if isinstance(input, torch.Tensor):
+        if input.device.type == 'cpu':
+            return _old_global_gather(input, dim, index, sparse_grad=sparse_grad, out=out)
+        input = input.contiguous()
+        
+    if isinstance(index, torch.Tensor):
+        index = index.contiguous()
+        if index.dtype == torch.int64 and index.device.type != 'cpu':
+            try:
+                return _old_global_gather(input, dim, index.to(torch.int32), sparse_grad=sparse_grad, out=out)
+            except Exception:
+                pass
+                
+    try:
+        return _old_global_gather(input, dim, index, sparse_grad=sparse_grad, out=out)
+    except RuntimeError as e:
+        if isinstance(input, torch.Tensor) and input.device.type != 'cpu':
+            dev = input.device
+            input_cpu = input.to('cpu')
+            index_cpu = index.to('cpu') if isinstance(index, torch.Tensor) else index
+            
+            if isinstance(index_cpu, torch.Tensor) and index_cpu.dtype != torch.int64:
+                index_cpu = index_cpu.to(torch.int64)
+                
+            res_cpu = _old_global_gather(input_cpu, dim, index_cpu, sparse_grad=sparse_grad, out=out)
+            return res_cpu.to(dev)
+        raise e
+
+torch.gather = _new_global_gather
+
+for mod_name, mod in list(sys.modules.items()):
+    if mod_name.startswith("hy3dgen") and mod is not None:
+        if hasattr(mod, "gather") and getattr(mod, "gather") == _old_global_gather:
+            setattr(mod, "gather", _new_global_gather)
+        if hasattr(mod, "torch"):
+            sub_torch = getattr(mod, "torch")
+            if hasattr(sub_torch, "gather"):
+                sub_torch.gather = _new_global_gather
+
+# ==============================================================================
+# SECTION 4 ADDENDUM: TORCH.UNIQUE CPU ROUTING INTERCEPTOR
+# ==============================================================================
+_old_unique = torch.unique
+_old_unique2 = torch._unique2 if hasattr(torch, '_unique2') else None
+
+def _new_unique(input, sorted=True, return_inverse=False, return_counts=False, dim=None):
+    """
+    Global interceptor for torch.unique.
+    DirectML lacks 'return_counts' and 'return_inverse' support. Forces a temporary 
+    host CPU transition to ensure structural integrity during volume token sorting.
+    """
+    if isinstance(input, torch.Tensor) and input.device.type != 'cpu':
+        orig_device = input.device
+        input_cpu = input.to('cpu')
+        
+        # Route to original underlying core CPU executor
+        outputs = _old_unique(input_cpu, sorted=sorted, return_inverse=return_inverse, return_counts=return_counts, dim=dim)
+        
+        # Send tensor sequences back out to their processing device
+        if isinstance(outputs, tuple):
+            return tuple(x.to(orig_device) if isinstance(x, torch.Tensor) else x for x in outputs)
+        return outputs.to(orig_device)
+        
+    return _old_unique(input, sorted=sorted, return_inverse=return_inverse, return_counts=return_counts, dim=dim)
+
+torch.unique = _new_unique
+
+if _old_unique2 is not None:
+    def _new_unique2(input, sorted=True, return_inverse=False, return_counts=False):
+        if isinstance(input, torch.Tensor) and input.device.type != 'cpu':
+            orig_device = input.device
+            input_cpu = input.to('cpu')
+            outputs = _old_unique2(input_cpu, sorted=sorted, return_inverse=return_inverse, return_counts=return_counts)
+            if isinstance(outputs, tuple):
+                return tuple(x.to(orig_device) if isinstance(x, torch.Tensor) else x for x in outputs)
+            return outputs.to(orig_device)
+        return _old_unique2(input, sorted=sorted, return_inverse=return_inverse, return_counts=return_counts)
+    torch._unique2 = _new_unique2
+
+# ==============================================================================
+# SECTION 4 ADDENDUM: REPLICATION_PAD3D HALF-PRECISION CPU/DML UPCAST INTERCEPTOR
+# ==============================================================================
+_old_pad = torch.nn.functional.pad
+
+def _new_pad(input, pad, mode='constant', value=None):
+    """
+    Global interceptor for torch.nn.functional.pad.
+    Catches 3D replication padding calls on half-precision float tensors (Float16)
+    and forces a temporary Float32 upcast to prevent 'not implemented' runtime failures.
+    """
+    if mode == 'replicate' and isinstance(input, torch.Tensor):
+        if len(pad) == 6 and input.dtype in [torch.float16, torch.bfloat16]:
+            orig_dtype = input.dtype
+            input_upcast = input.to(torch.float32)
+            padded = _old_pad(input_upcast, pad, mode=mode, value=value)
+            return padded.to(orig_dtype)
+
+    return _old_pad(input, pad, mode=mode, value=value)
+
+torch.nn.functional.pad = _new_pad
+
+for mod_name, mod in list(sys.modules.items()):
+    if mod_name.startswith("hy3dgen") and mod is not None:
+        if hasattr(mod, "F") and hasattr(getattr(mod, "F"), "pad"):
+            sub_f = getattr(mod, "F")
+            if sub_f.pad == _old_pad:
+                sub_f.pad = _new_pad
+
+# ==============================================================================
+# SECTION 4 ADDENDUM: CONV3D DIRECTML VALIDATION MACRO BYPASS (CPU ROUTING)
+# ==============================================================================
+_old_conv3d = torch.nn.functional.conv3d
+
+def _new_conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
+    """
+    Global interceptor for torch.nn.functional.conv3d.
+    Bypasses a known bug in torch-directml where 5D tensors cause a 4D layout validation failure.
+    """
+    if isinstance(input, torch.Tensor) and input.device.type != 'cpu':
+        dev = input.device
+        input_cpu = input.to('cpu')
+        weight_cpu = weight.to('cpu')
+        bias_cpu = bias.to('cpu') if bias is not None else None
+        
+        orig_dtype = input.dtype
+        if orig_dtype in [torch.float16, torch.bfloat16]:
+            input_cpu = input_cpu.to(torch.float32)
+            weight_cpu = weight_cpu.to(torch.float32)
+            if bias_cpu is not None:
+                bias_cpu = bias_cpu.to(torch.float32)
+                
+        res_cpu = _old_conv3d(input_cpu, weight_cpu, bias_cpu, stride, padding, dilation, groups)
+        
+        if orig_dtype in [torch.float16, torch.bfloat16]:
+            res_cpu = res_cpu.to(orig_dtype)
+            
+        return res_cpu.to(dev)
+        
+    return _old_conv3d(input, weight, bias, stride, padding, dilation, groups)
+
+torch.nn.functional.conv3d = _new_conv3d
+
+# Broad-spectrum internal module namespace sweep
+for mod_name, mod in list(sys.modules.items()):
+    if mod_name.startswith("hy3dgen") and mod is not None:
+        if hasattr(mod, "pad") and getattr(mod, "pad") == _old_pad:
+            setattr(mod, "pad", _new_pad)
+        if hasattr(mod, "conv3d") and getattr(mod, "conv3d") == _old_conv3d:
+            setattr(mod, "conv3d", _new_conv3d)
+        if hasattr(mod, "unique") and getattr(mod, "unique") == _old_unique:
+            setattr(mod, "unique", _new_unique)
+            
+        if hasattr(mod, "F"):
+            sub_f = getattr(mod, "F")
+            if hasattr(sub_f, "pad") and sub_f.pad == _old_pad:
+                sub_f.pad = _new_pad
+            if hasattr(sub_f, "conv3d") and sub_f.conv3d == _old_conv3d:
+                sub_f.conv3d = _new_conv3d
+
+# ==============================================================================
+# SECTION 5: MODEL PIPELINE LOAD INTERCEPTION (HOST RAM STAGING GATE)
+# ==============================================================================
+from hy3dgen.shapegen import pipelines 
+
+if hasattr(pipelines, "Hunyuan3DDiTFlowMatchingPipeline"):
+    target_class = pipelines.Hunyuan3DDiTFlowMatchingPipeline
+    _old_from_pretrained = target_class.from_pretrained
+
+    @classmethod
+    def _new_from_pretrained(cls, pretrained_model_name_or_path, *args, **kwargs):
+        if 'device' in kwargs:
+            kwargs['device'] = "cpu"  
+        instance = _old_from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
+        
+        if hasattr(instance, 'vae') and instance.vae is not None:
+            print("[DirectML Interceptor] Isolating VAE/Autoencoder to Host System RAM to prevent TDR timeouts...")
+            instance.vae = instance.vae.to('cpu')
+            instance.vae.to = lambda *args, **kwargs: instance.vae
+            instance.vae.cuda = lambda *args, **kwargs: instance.vae
+            
+            if hasattr(instance.vae, 'volume_decoder') and instance.vae.volume_decoder is not None:
+                vd = instance.vae.volume_decoder
+                vd.to = lambda *args, **kwargs: vd
+                vd.cuda = lambda *args, **kwargs: vd
+                
+                # Dynamic instance-level hook to enforce CPU routing during execution loop
+                _old_vd_call = vd.__call__
+                def _wrapped_vd_call(latents, geo_decoder, *vd_args, **vd_kwargs):
+                    print("[DirectML Interceptor] Intercepting Volume Decoder loop. Enforcing host CPU execution...")
+                    
+                    if hasattr(geo_decoder, 'to'):
+                        geo_decoder.to('cpu')
+                    if isinstance(latents, torch.Tensor):
+                        latents = latents.to('cpu')
+                        
+                    sanitized_args = tuple(x.to('cpu') if isinstance(x, torch.Tensor) else x for x in vd_args)
+                    sanitized_kwargs = {k: (v.to('cpu') if isinstance(v, torch.Tensor) else v) for k, v in vd_kwargs.items()}
+                    
+                    outputs = _old_vd_call(latents, geo_decoder, *sanitized_args, **sanitized_kwargs)
+                    
+                    if isinstance(outputs, torch.Tensor):
+                        return outputs.to('cpu')
+                    elif isinstance(outputs, tuple):
+                        return tuple(x.to('cpu') if isinstance(x, torch.Tensor) else x for x in outputs)
+                    return outputs
+                
+                vd.__call__ = _wrapped_vd_call
+
+            if hasattr(instance.vae, 'geo_decoder') and instance.vae.geo_decoder is not None:
+                instance.vae.geo_decoder.to = lambda *args, **kwargs: instance.vae.geo_decoder
+                instance.vae.geo_decoder.cuda = lambda *args, **kwargs: instance.vae.geo_decoder
+
+        if hasattr(instance, 'enable_flashvdm'):
+            _old_flashvdm = instance.enable_flashvdm
+            instance.enable_flashvdm = lambda mc_algo="mc", *f_args, **f_kwargs: _old_flashvdm(mc_algo="mc", *f_args, **f_kwargs)
+        return instance
+
+    target_class.from_pretrained = _new_from_pretrained
+
+# ==============================================================================
+# SECTION 6: LOCAL MODULE NAMESPACE INTERCEPTION (BYPASSING PRE-IMPORTED SYMBOLS)
+# ==============================================================================
+try:
+    from hy3dgen.shapegen.models.denoisers import hunyuan3ddit
+    if hasattr(hunyuan3ddit, 'scaled_dot_product_attention'):
+        hunyuan3ddit.scaled_dot_product_attention = _new_sdpa
+        print("[DirectML Interceptor] Secured local namespace inside hunyuan3ddit.")
+except Exception as ns_err:
+    print(f"[DirectML Interceptor] Skipping hunyuan3ddit namespace hook: {ns_err}")
+
+try:
+    import sys
+    if 'gradio_app' in sys.modules:
+        gradio_mod = sys.modules['gradio_app']
+        if hasattr(gradio_mod, '_old_tensor_to'):
+            gradio_mod._old_tensor_to = _new_tensor_to
+            print("[DirectML Interceptor] Successfully hijacked gradio_app.py's internal _old_tensor_to reference.")
+except Exception as gradio_err:
+    print(f"[DirectML Interceptor] Warning: Failed to hook gradio_app module namespace: {gradio_err}")
+
+# ==============================================================================
+# SECTION 7: MMGP BACKEND MEMORY ENGINE BYPASS (PREVENT TDR DRIVER CRASHES)
+# ==============================================================================
+try:
+    import mmgp.offload as mmgp_offload
+    
+    if hasattr(mmgp_offload, 'gpu_load_blocks'):
+        _old_gpu_load_blocks = mmgp_offload.gpu_load_blocks
+        def _new_gpu_load_blocks(self, model_id, entry_name=None, force_load=False):
+            model_id_str = str(model_id).lower()
+            entry_str = str(entry_name).lower() if entry_name else ""
+            # Hard isolation fence for any VAE/Decoder blocks to prevent MMGP from pulling them onto DML
+            if "vae" in model_id_str or "vae" in entry_str or "autoencoder" in model_id_str or "volume" in entry_str:
+                return
+            return _old_gpu_load_blocks(self, model_id, entry_name, force_load)
+        mmgp_offload.gpu_load_blocks = _new_gpu_load_blocks
+
+    if hasattr(mmgp_offload, 'cpu_to_gpu'):
+        def _new_cpu_to_gpu(stream, blocks):
+            target_dev = torch_directml.device()
+            if isinstance(blocks, dict):
+                for k, p in list(blocks.items()):
+                    if isinstance(p, torch.Tensor):
+                        # Ensure VAE components don't get routed back out by block sweeps
+                        if "vae" in str(k).lower() or "volume_decoder" in str(k).lower():
+                            blocks[k] = _old_tensor_to(p, torch.device('cpu'), non_blocking=False)
+                        else:
+                            blocks[k] = _old_tensor_to(p, target_dev, non_blocking=False)
+            elif isinstance(blocks, list):
+                for i, p in enumerate(blocks):
+                    if isinstance(p, torch.Tensor):
+                        blocks[i] = _old_tensor_to(p, target_dev, non_blocking=False)
+            return
+                
+        mmgp_offload.cpu_to_gpu = _new_cpu_to_gpu
+        print("[DirectML Interceptor] Re-anchored and synchronized raw memory offloader mechanisms.")
+
+    # Injected VAE Structural Shield: Deep intercept on the underlying volume decoder's core module execution call
+    # This acts as an immediate firewall right before torch._C._nn.pad invokes the CPU fallback crash loop
+    import hy3dgen.shapegen.models.autoencoders.volume_decoders as vd_mod
+    if hasattr(vd_mod, 'FlashVDMVolumeDecoder'):
+        _orig_vdm_call = vd_mod.FlashVDMVolumeDecoder.__call__
+        
+        def _dml_safeguarded_vdm_call(self, latents, geo_decoder, *args, **kwargs):
+            print("\n[DirectML Interceptor] Structural Guard Active: Enforcing hard CPU isolation block for FlashVDM volume sequence...")
+            
+            # 1. Force clear hardware handles and empty cache to prevent TDR timeouts before dropping down
+            torch.cuda.synchronize()
+            gc.collect()
+            torch.cuda.empty_cache()
+            
+            # 2. Push inputs explicitly to system host architecture memory structures
+            if isinstance(latents, torch.Tensor):
+                latents = latents.to('cpu')
+            if hasattr(geo_decoder, 'to'):
+                geo_decoder.to('cpu')
+                
+            # 3. Strip any residual DML device assignments from kwargs
+            if 'device' in kwargs:
+                kwargs['device'] = 'cpu'
+                
+            # 4. Safely evaluate structural matrix sequences directly on CPU
+            res = _orig_vdm_call(self, latents, geo_decoder, *args, **kwargs)
+            
+            # 5. Flush host RAM and return tensor layout sequence
+            gc.collect()
+            if isinstance(res, torch.Tensor):
+                return res.to('cpu')
+            elif isinstance(res, tuple):
+                return tuple(x.to('cpu') if isinstance(x, torch.Tensor) else x for x in res)
+            return res
+
+        vd_mod.FlashVDMVolumeDecoder.__call__ = _dml_safeguarded_vdm_call
+        print("[DirectML Interceptor] FlashVDMVolumeDecoder interceptor compiled successfully.")
+
+except Exception as mmgp_err:
+    print(f"[DirectML Interceptor] Warning: Severe MMGP engine patch failure: {mmgp_err}")
+
 # Hunyuan 3D is licensed under the TENCENT HUNYUAN NON-COMMERCIAL LICENSE AGREEMENT
 # except for the third-party components listed below.
 # Hunyuan 3D does not impose any additional limitations beyond what is outlined
